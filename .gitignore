@@ -163,6 +163,8 @@ Thumbs.db
 CheXpert_Dataset/
 HAM10000_Dataset/
 chest_xray_pheumonia/
+NIH_ChestXray14/
+BCN20000_Dataset/
 DS_Project_Plots/
 DS_project_images/
 

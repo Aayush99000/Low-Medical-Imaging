@@ -299,7 +299,11 @@ def plot_data_efficiency(
 
 
 DATASET_STYLES = {"pneumonia": ("#2a78d6", "o", "Pneumonia"), "ham10000": ("#eb6834", "s", "HAM10000"),
-                  "chexpert": ("#1f9e6e", "^", "CheXpert")}
+                  "chexpert": ("#1f9e6e", "^", "CheXpert"),
+                  # external test sets, each in its training dataset's style
+                  "pneumonia-nih": ("#2a78d6", "o", "Pneumonia → NIH"),
+                  "ham10000-bcn": ("#eb6834", "s", "HAM10000 → BCN20000"),
+                  "chexpert-nih": ("#1f9e6e", "^", "CheXpert → NIH")}
 
 
 def plot_reliability(rows: List[Dict], metric: str = "test_auc", save_prefix: Optional[str] = None):
@@ -362,3 +366,70 @@ def plot_reliability(rows: List[Dict], metric: str = "test_auc", save_prefix: Op
         for name, f in figs.items():
             f.savefig(f"{save_prefix}_{name}.png", dpi=300, bbox_inches="tight", facecolor=SURFACE)
     return figs
+
+
+def plot_external_shift(results: List[Dict], metric: str = "test_auc", pairs: Sequence = (),
+                        save_path: Optional[str] = None):
+    """
+    external_shift.py output, one column per training dataset with an external test set. Top: the medical - general
+    difference of each matched pair on the in-domain test set (solid, filled markers) and the external one (dashed,
+    hollow markers), with 95% CIs. Bottom, over every model pair: how often one in-domain study orders a pair as the
+    in-domain mean does, as the external mean does, and the share of pairs whose two means agree.
+    """
+    label = METRIC_LABELS.get(metric, metric)
+    fig, axes = plt.subplots(2, len(results), figsize=(4.8 * len(results), 8.8), facecolor=SURFACE, squeeze=False)
+    for col, r in enumerate(results):
+        top, bottom = axes[0][col], axes[1][col]
+        sizes = {k: list(r["curves"][k]["sizes"].values()) for k in (r["dataset"], r["name"])}
+        n = np.array([s["n_train"] for s in sizes[r["name"]]])
+        for a, b in pairs:
+            family, _, marker, name = _style_of(a)
+            color = FAMILY_COLORS[family]
+            for k, ls, alpha in ((r["dataset"], "-", 0.12), (r["name"], "--", 0.08)):
+                cs = [next((c for c in s["comparisons"][metric] if (c["a"], c["b"]) == (a, b)), None) for s in sizes[k]]
+                if None in cs:
+                    break
+                lo, hi = np.array([c["ci_total"] for c in cs]).T
+                top.fill_between(n, lo, hi, color=color, alpha=alpha, linewidth=0)
+                external = k == r["name"]
+                top.plot(n, [c["mean_diff"] for c in cs], color=color, linestyle=ls, linewidth=2, marker=marker,
+                         markersize=6, markerfacecolor=SURFACE if external else color,
+                         markeredgecolor=color if external else SURFACE, markeredgewidth=1.5,
+                         label=f"{name} − {_style_of(b)[3]}" if not external else None)
+        top.axhline(0, color=TEXT_MUTED, linewidth=1, linestyle=(0, (2, 3)))
+        _size_axis(top, n)
+        _style_axis(top, DATASET_STYLES.get(r["name"], (None, None, r["name"]))[2],
+                    f"Medical − general {label}", xlabel="Training images", integer_x=False)
+
+        rows = r["rows"]
+        sub_n = sorted({x["n_train"] for x in rows})
+        for key, color, ls, marker, name in (
+                ("in_agree", TEXT, "-", "o", "one study vs in-domain mean"),
+                ("transfer", TEXT_MUTED, "--", "s", "one study vs external mean"),
+                ("means_agree", "#9a9893", ":", "^", "in-domain mean vs external mean")):
+            ys = [np.mean([float(x[key]) for x in rows if x["n_train"] == v]) for v in sub_n]
+            bottom.plot(sub_n, ys, color=color, linestyle=ls, linewidth=2, marker=marker, markersize=6,
+                        markeredgecolor=SURFACE, label=name)
+        bottom.axhline(0.5, color=TEXT_MUTED, linewidth=1, linestyle=(0, (2, 3)))
+        _size_axis(bottom, np.array(sub_n))
+        bottom.set_ylim(0, 1.05)
+        _style_axis(bottom, "Does the in-domain ranking hold externally?", "Share over model pairs and draws",
+                    xlabel="Training images", integer_x=False)
+    # every column has the same series, so one legend per row, above it, keeps the plots clear
+    top_handles, top_labels = axes[0][0].get_legend_handles_labels()
+    top_handles += [plt.Line2D([], [], color=TEXT_MUTED, linewidth=2),
+                    plt.Line2D([], [], color=TEXT_MUTED, linewidth=2, linestyle="--")]
+    top_labels += ["in-domain test set", "external test set"]
+    fig.suptitle(f"In-domain vs external test sets ({label}; the same fitted probes score both)", fontsize=13,
+                 color=TEXT, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0, 1, 0.93), h_pad=5)
+    legend_kw = dict(frameon=False, labelcolor=TEXT, fontsize=9, handlelength=3.2, loc="lower left")
+    x0 = axes[0][0].get_position().x0
+    fig.legend(top_handles, top_labels, ncol=len(top_labels), bbox_to_anchor=(x0, axes[0][0].get_position().y1 + 0.03),
+               **legend_kw)
+    fig.legend(*axes[1][0].get_legend_handles_labels(), ncol=3,
+               bbox_to_anchor=(x0, axes[1][0].get_position().y1 + 0.03), **legend_kw)
+    if save_path:
+        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches="tight", facecolor=SURFACE)
+    return fig

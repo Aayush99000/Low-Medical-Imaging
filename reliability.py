@@ -15,9 +15,10 @@ checks that model against the measured agreement.
 Examples:
     python reliability.py                                    # every dataset with curves in experiments_curves/
     python reliability.py --datasets chexpert --metric test_balanced_acc
+    python reliability.py --datasets pneumonia-nih chexpert-nih ham10000-bcn --name reliability_external
 
-Outputs in --curves_dir: reliability[_<metric>].json / .csv, reliability[_<metric>]_variance.png and
-reliability[_<metric>]_agreement.png.
+Outputs in --curves_dir: <name>[_<metric>].json / .csv, <name>[_<metric>]_variance.png and
+<name>[_<metric>]_agreement.png.
 '''
 import argparse
 import csv
@@ -37,7 +38,9 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--curves_dir", default="experiments_curves")
     p.add_argument("--datasets", nargs="+", default=["pneumonia", "ham10000", "chexpert"],
-                   help="datasets without <dataset>_curves.json are skipped")
+                   help="datasets without <dataset>_curves.json are skipped; external test sets are named "
+                        "<dataset>-<external>")
+    p.add_argument("--name", default="reliability", help="output file prefix")
     p.add_argument("--metric", default="test_auc", choices=["test_auc", "test_balanced_acc"])
     p.add_argument("--n_boot", type=int, default=500, help="test-set bootstrap resamples per draw")
     p.add_argument("--n_splits", type=int, default=2000, help="random study / reference splits per k")
@@ -129,7 +132,7 @@ def main():
         rows += analyse_dataset(args, dataset, rng)
 
     tag = "" if args.metric == "test_auc" else f"_{args.metric.removeprefix('test_')}"
-    out = Path(args.curves_dir) / f"reliability{tag}"
+    out = Path(args.curves_dir) / f"{args.name}{tag}"
     with open(f"{out}.json", "w") as f:
         json.dump({"metric": args.metric, "n_boot": args.n_boot, "alpha": args.alpha, "k_draws": K_DRAWS,
                    "rows": rows}, f, indent=2)

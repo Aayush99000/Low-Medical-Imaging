@@ -6,15 +6,19 @@ models see the same subsets, and the n=300 draws 0-4 are exactly the subsets of 
 Each probe standardizes the features and fits an L2 logistic regression, with C picked by stratified 5-fold CV on
 the subset by log-loss (AUC alone favours over-regularized probes whose probabilities all sit near the class prior,
 which ruins thresholded metrics such as balanced accuracy), class-weighted where DATASET_PROTOCOL says so. Size "all" is the whole training pool (one image
-per lesion / patient where the dataset has them).
+per lesion / patient where the dataset has them). Every probe also scores the dataset's external test sets
+(src/data/external_datasets.py) that have a cache for every model, and those results are written like a dataset of
+their own named <dataset>-<external> (e.g. chexpert-nih), so reliability.py analyses them the same way.
 
 Examples:
     python probe_curves.py --dataset pneumonia
     python probe_curves.py --dataset chexpert --sizes 25 50 100 300 1000 --n_draws 20 --n_jobs 32
+    python probe_curves.py --dataset ham10000 --external          # in-domain test set only
 
 Outputs in --out_dir: <dataset>_<model>_n<size>_curve_predictions.npz (labels, probs (draws, N, C)),
 <dataset>_curves.json (per-size results and comparisons), <dataset>_curves.png (AUC) and
-<dataset>_curves_balanced_acc.png. reliability.py analyses these outputs further.
+<dataset>_curves_balanced_acc.png, and the same for each <dataset>-<external>. reliability.py analyses these
+outputs further.
 '''
 import argparse
 import contextlib
@@ -28,6 +32,7 @@ from joblib import Parallel, delayed
 from compare_models import load_predictions
 from extract_features import PROBE_MODELS
 from run_experiment import add_data_args
+from src.data.external_datasets import EXTERNAL_SETS, external_task
 from src.protocol import DATASET_PROTOCOL, PROTOCOL
 from src.utils.plot_utils import plot_data_efficiency
 from src.utils.stats_utils import bootstrap_test_metric, compare_models_on_test, holm_adjust
@@ -58,6 +63,8 @@ def parse_args():
     p.add_argument("--n_jobs", type=int, default=-1)
     p.add_argument("--ref_dir", default="experiments", help="run_experiment.py outputs, compared at n=300")
     p.add_argument("--smoke_test", action="store_true", help="the *_smoke_features.npz caches")
+    p.add_argument("--external", nargs="*", help="external test sets to score (default: every one of the dataset's "
+                   "sets cached for all models; no names: none)")
     return p.parse_args()
 
 
@@ -95,7 +102,7 @@ class SubsetSampler:
         return np.array([self.row[p] for p in paths])
 
 
-def fit_probe(X, y, X_test, n_classes, class_weight, seed):
+def fit_probe(X, y, X_tests, n_classes, class_weight, seed):
     """Standardize, then L2 logistic regression with C chosen by stratified CV on the training subset (log-loss)."""
     from sklearn.exceptions import ConvergenceWarning
     from sklearn.linear_model import LogisticRegressionCV
@@ -114,7 +121,8 @@ def fit_probe(X, y, X_test, n_classes, class_weight, seed):
                                    scoring="neg_log_loss",
                                    class_weight=class_weight, max_iter=2000)
         clf.fit(scaler.transform(X), y)
-        return clf.predict_proba(scaler.transform(X_test)).astype(np.float32), float(np.ravel(clf.C_)[0])
+        probs = [clf.predict_proba(scaler.transform(X_t)).astype(np.float32) for X_t in X_tests]
+        return probs, float(np.ravel(clf.C_)[0])
 
 
 def as_draws(probs, labels, seeds):
@@ -147,6 +155,29 @@ def summarize_size(size, preds, labels, seeds, models, n_boot):
                 c["delong_sig_opposite_direction"] = float(np.mean([s and sg == -np.sign(c["mean_diff"]) for s, sg in d]))
         out["comparisons"][metric] = comps
     return size, out
+
+
+def external_features(args, models, suffix):
+    """{<dataset>-<external>: (labels, {model: features})} for the external sets cached for every model."""
+    names = EXTERNAL_SETS[args.dataset] if args.external is None else args.external
+    out = {}
+    for ext in names:
+        if ext not in EXTERNAL_SETS[args.dataset]:
+            raise SystemExit(f"{ext} is not an external test set for {args.dataset}")
+        paths = {m: Path(args.features_dir) / f"{ext}_{m}{suffix}_features.npz" for m in models}
+        if not all(p.exists() for p in paths.values()):
+            if args.external:
+                raise SystemExit(f"{ext}: no cache for {', '.join(m for m, p in paths.items() if not p.exists())}")
+            continue
+        test_paths, labels, info = external_task(ext, args.dataset, seed=PROTOCOL["seed"])
+        X = {}
+        for m, p in paths.items():
+            c = np.load(p)
+            row = {q: i for i, q in enumerate(c["names"].tolist())}
+            X[m] = c["X"][[row[Path(q).name] for q in test_paths]].astype(np.float32)
+        print(f"[probe_curves] external {ext}: {info['n_test']} test images, {info['class_counts']}")
+        out[f"{args.dataset}-{ext}"] = (labels, X)
+    return out
 
 
 def reference_check(args, preds, labels, seeds, models):
@@ -211,31 +242,44 @@ def main():
             continue
         print(f"[probe_curves] n={s}: {n_draws} draws of {len(subsets[s][0][1])} images", flush=True)
 
+    # every probe scores the test set and each external test set
+    evals = {args.dataset: (test_y, test_X), **external_features(args, args.models, suffix)}
     tasks = [(m, s, r, rows) for s, draws in subsets.items() for r, rows in draws for m in args.models]
     fits = Parallel(n_jobs=args.n_jobs, verbose=5)(
-        delayed(fit_probe)(pool_X[m][rows].astype(np.float32), pool_y[rows], test_X[m], n_classes, class_weight, r)
+        delayed(fit_probe)(pool_X[m][rows].astype(np.float32), pool_y[rows], [X[m] for _, X in evals.values()],
+                           n_classes, class_weight, r)
         for m, s, r, rows in tasks)
 
-    preds, chosen_C = {s: {} for s in subsets}, {s: {} for s in subsets}
+    preds = {name: {s: {} for s in subsets} for name in evals}
+    chosen_C = {s: {} for s in subsets}
     for (m, s, r, rows), (probs, C) in zip(tasks, fits):
-        preds[s].setdefault(m, []).append(probs)
+        for name, p in zip(evals, probs):
+            preds[name][s].setdefault(m, []).append(p)
         chosen_C[s].setdefault(m, []).append(C)
     seeds = {s: [r for r, _ in draws] for s, draws in subsets.items()}
+    for name, (labels, _) in evals.items():
+        write_outputs(args, name, preds[name], labels, subsets, seeds, chosen_C, class_weight, out_dir, suffix)
+    if "300" in subsets:
+        reference_check(args, preds[args.dataset]["300"], test_y, seeds["300"], args.models)
+
+
+def write_outputs(args, name, preds, test_y, subsets, seeds, chosen_C, class_weight, out_dir, suffix):
+    """Predictions, summaries, tables and figures for one evaluation set (the test set or an external one)."""
     for s in subsets:
         for m in args.models:
             preds[s][m] = np.stack(preds[s][m])
-            np.savez(out_dir / f"{args.dataset}_{m}{suffix}_n{s}_curve_predictions.npz", labels=test_y,
+            np.savez(out_dir / f"{name}_{m}{suffix}_n{s}_curve_predictions.npz", labels=test_y,
                      probs=preds[s][m], seeds=np.array(seeds[s]), C=np.array(chosen_C[s][m]))
 
     summaries = dict(Parallel(n_jobs=min(len(subsets), args.n_jobs if args.n_jobs > 0 else len(subsets)))(
         delayed(summarize_size)(s, preds[s], test_y, seeds[s], args.models, args.n_boot) for s in subsets))
-    curves = {"dataset": args.dataset, "models": list(args.models), "probe": "logistic_regression_cv_log_loss",
-              "C_grid": C_GRID.tolist(), "class_weight": class_weight, "sizes": {}}
+    curves = {"dataset": name, "trained_on": args.dataset, "models": list(args.models),
+              "probe": "logistic_regression_cv_log_loss", "C_grid": C_GRID.tolist(), "class_weight": class_weight, "sizes": {}}
     for s in subsets:
         curves["sizes"][s] = {"n_train": int(len(subsets[s][0][1])), "seeds": seeds[s],
                               "C": chosen_C[s], **summaries[s]}
 
-    print(f"\n{args.dataset}: test AUC by training-set size, mean over draws [95% CI test set + draws]")
+    print(f"\n{name}: test AUC by training-set size, mean over draws [95% CI test set + draws]")
     print(f"{'n':>7s}" + "".join(f"{m:>30s}" for m in args.models))
     for s, c in curves["sizes"].items():
         cells = [f"{r['mean']:.3f} [{r['ci_total'][0]:.3f}, {r['ci_total'][1]:.3f}]"
@@ -250,15 +294,12 @@ def main():
                   f"[{comp['ci_total'][0]:+.4f}, {comp['ci_total'][1]:+.4f}]  p_holm={comp['p_holm']:.4f}  "
                   f"agree={comp['draw_agreement']:.2f}")
 
-    if "300" in subsets:
-        reference_check(args, preds["300"], test_y, seeds["300"], args.models)
-
-    with open(out_dir / f"{args.dataset}{suffix}_curves.json", "w") as f:
+    with open(out_dir / f"{name}{suffix}_curves.json", "w") as f:
         json.dump(curves, f, indent=2)
     for metric, tag in (("test_auc", ""), ("test_balanced_acc", "_balanced_acc")):
-        plot_data_efficiency(curves, metric=metric, pairs=PAIRS, title=args.dataset,
-                             save_path=out_dir / f"{args.dataset}{suffix}_curves{tag}.png")
-    print(f"\nSaved {args.dataset}{suffix}_curves.json, the AUC and balanced-accuracy figures and the per-size "
+        plot_data_efficiency(curves, metric=metric, pairs=PAIRS, title=name,
+                             save_path=out_dir / f"{name}{suffix}_curves{tag}.png")
+    print(f"\nSaved {name}{suffix}_curves.json, the AUC and balanced-accuracy figures and the per-size "
           f"predictions to {out_dir}")
 
 

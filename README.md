@@ -91,6 +91,20 @@ Chest X-rays labelled for 14 findings (Pneumonia, Edema, Atelectasis, Pleural Ef
 
 <img src="images/chexpert_samples.png" alt="CheXpert frontal and lateral views" width="500" />
 
+**4. External test sets** (`src/data/external_datasets.py`). Each training dataset also gets a test set from another hospital, labelled for the same task. The probes are never trained on these sets.
+
+| External set | Probes trained on | Task | Test images |
+|---|---|---|---|
+| NIH ChestX-ray14, official test split · [NIH](https://nihcc.app.box.com/v/ChestXray-NIHCC) | CheXpert | Effusion vs every other finding | 2,797 (773 positive) |
+| NIH ChestX-ray14, official test split | Pneumonia | Pneumonia vs No Finding | 2,576 (311 positive) |
+| BCN20000, Hospital Clínic Barcelona dermoscopy · [ISIC 2019](https://challenge.isic-archive.com/data/#2019) | HAM10000 | the 7 HAM10000 classes | 3,454 |
+
+- **Independent cases:** one image per patient (NIH) or lesion (BCN20000). A patient with any positive image counts as positive and contributes a random positive image.
+- **NIH labels** are mined from radiology reports, so they are noisier than CheXpert's radiologist-labelled test set. NIH images are 1024-pixel originals; CheXpert-v1.0-small is downsampled.
+- **Pneumonia → NIH is the largest shift.** The training set is paediatric and NIH is adult, and the label definitions differ. Absolute AUCs are not comparable across sets; the model ranking is what is compared.
+- **BCN20000** is the 12,413 ISIC 2019 images with a `BCN_` lesion id. ISIC 2019 labels HAM10000's akiec images AK, so AK maps to akiec. SCC has no HAM10000 class and is dropped.
+- `slurm/download_external.sbatch` downloads both sets; see the Explorer section below.
+
 ## 🧠 Models
 
 All models share the same classification head on top of the backbone's pooled features (`ClassificationHead` in `src/models/ModelC.py`):
@@ -133,7 +147,8 @@ Softmax turns the logits into probabilities, and the loss is cross-entropy (clas
 - **Normalization:** DINOv2 uses ImageNet statistics and RAD-DINO its own (mean 0.5307, std 0.2583). Both CLIP models use OpenAI CLIP's.
 - **Position embeddings:** CLIP, BiomedCLIP and SigLIP are interpolated from their native size to 448. DINOv2 interpolates at any size.
 - **BiomedCLIP** needs `open_clip_torch` and `timm`.
-- **RAD-DINO saw our CheXpert test images during pretraining.** Its training list ([`training_images.csv`](https://huggingface.co/microsoft/rad-dino/blob/main/training_images.csv)) includes all 200 CheXpert validation patients, which make up our CheXpert test set. It saw the images but not the labels. Its CheXpert results are reported with that caveat. The pneumonia and HAM10000 test sets are not in its training data.
+- **RAD-DINO saw our CheXpert test images during pretraining.** Its training list ([`training_images.csv`](https://huggingface.co/microsoft/rad-dino/blob/main/training_images.csv)) includes all 200 CheXpert validation patients, which make up our CheXpert test set. It saw the images but not the labels. Its CheXpert results are reported with that caveat. The list also has all 112,120 NIH ChestX-ray14 images, so RAD-DINO saw the NIH external test images too, again without labels. The pneumonia, HAM10000 and BCN20000 test sets are not in its training data.
+- **MedSigLIP's** model card names neither NIH ChestX-ray14 nor any ISIC or BCN20000 data.
 
 ## 🛠️ Pipeline
 
@@ -144,7 +159,7 @@ Softmax turns the logits into probabilities, and the loss is cross-entropy (clas
 5. **Statistics** (`src/utils/stats_utils.py`, `compare_models.py`) — bootstrap CIs, DeLong's test, paired comparisons with Holm correction
 6. **Plots** (`src/utils/plot_utils.py`) — training curves, per-fold test results and data-efficiency curves
 7. **Runner** (`run_experiment.py`) — runs one model on one dataset under the shared protocol; `compare_models.py` then builds the results table and runs the planned comparisons
-8. **Data-efficiency curves** (`extract_features.py`, `probe_curves.py`, `reliability.py`) — linear probes on cached frozen features across training-set sizes, and how reliable one low-data comparison is (see below)
+8. **Data-efficiency curves** (`extract_features.py`, `probe_curves.py`, `reliability.py`, `external_shift.py`) — linear probes on cached frozen features across training-set sizes, how reliable one low-data comparison is, and whether it holds on an external test set (see below)
 
 ```bash
 python run_experiment.py --dataset pneumonia --model B_imagenet_probe
@@ -173,16 +188,26 @@ Per size it reports each model's test AUC and balanced accuracy with 95% CIs (te
    - **How often a study gets the order right.** It checks whether one study, or the mean of k studies, orders the pair the same way as the mean of the other draws.
    - **How often a study's own test-set CI misleads.** It counts studies whose CI calls the difference significant, in the right or the wrong direction.
 
+4. **External test sets.** `extract_features.py --external` caches each external set's features. `probe_curves.py` then scores every fitted probe on both the dataset's own test set and its external sets. It writes the external results as a dataset of their own, `<dataset>-<external>` (e.g. `chexpert-nih`), which `reliability.py` can analyse too. `external_shift.py` treats each draw as one study scored on both test sets and reports, for every model pair and size:
+   - how often one in-domain study predicts the external order;
+   - whether the in-domain and external means agree;
+   - reversals: pairs whose in-domain and external 95% CIs both exclude zero, with opposite signs.
+
 ```bash
 python extract_features.py --dataset pneumonia --model C_medsiglip_probe      # once per probe model
-python probe_curves.py --dataset pneumonia                                    # CPU only, minutes
+python extract_features.py --dataset chexpert --model C_medsiglip_probe --external nih   # pneumonia shares the nih cache
+python extract_features.py --dataset ham10000 --model C_medsiglip_probe --external bcn
+python probe_curves.py --dataset pneumonia                                    # CPU only, minutes; scores pneumonia-nih too
 python reliability.py                                                         # after the curves of every dataset
+python reliability.py --datasets pneumonia-nih chexpert-nih ham10000-bcn --name reliability_external
+python external_shift.py
 ```
 
 Outputs go to `experiments_curves/`:
 - `<dataset>_curves.json`, plus the `<dataset>_curves.png` (AUC) and `<dataset>_curves_balanced_acc.png` figures;
 - the test predictions for every size and draw;
-- `reliability.json` / `.csv` and the `reliability_variance.png` / `reliability_agreement.png` figures.
+- `reliability.json` / `.csv` and the `reliability_variance.png` / `reliability_agreement.png` figures (`reliability_external*` for the external sets);
+- `external_shift.json` and `external_shift.png`.
 
 ## 🚀 Quick Start
 
@@ -227,7 +252,19 @@ CheXpert_Dataset/                       # CheXpert-v1.0-small; CSV paths are res
 │   └── patient64541/study1/view1_frontal.jpg
 ├── train.csv
 └── valid.csv
+
+NIH_ChestXray14/                        # external test set; slurm/download_external.sbatch
+├── Data_Entry_2017_v2020.csv
+├── test_list.txt
+└── images.zip                          # the 25,596 test-split PNGs, uncompressed, under images/
+
+BCN20000_Dataset/                       # external test set; slurm/download_external.sbatch
+├── ISIC_2019_Training_Metadata.csv
+├── ISIC_2019_Training_GroundTruth.csv
+└── images.zip                          # the 12,413 BCN_ images, under images/
 ```
+
+The external images are kept in one zip per set: creating tens of thousands of small files on Explorer's `/scratch` can crawl. `slurm/extract_external.sbatch` unpacks the zip onto the GPU node's local disk before extracting features. To run `extract_features.py --external` elsewhere, unzip `images.zip` in place, or pass the unpacked folder as `--external_root`.
 
 ### 4. MedSigLIP access
 
@@ -280,6 +317,17 @@ sbatch slurm/probe_curves.sbatch --dataset chexpert
 sbatch --partition=short --cpus-per-task=4 --mem=16G --time=01:00:00 --wrap "MPLBACKEND=Agg /scratch/$USER/envs/lowmed/bin/python reliability.py"
 ```
 
+For the external test sets, download them on a CPU node (about 45 minutes for both), then cache their features before running `probe_curves.sbatch`:
+
+```bash
+sbatch slurm/download_external.sbatch                     # or: nih / bcn
+sbatch slurm/extract_external.sbatch nih chexpert C_medsiglip_probe C0_siglip_probe B_imagenet_probe   # any probe models
+sbatch slurm/extract_external.sbatch bcn ham10000 C_medsiglip_probe C0_siglip_probe B_imagenet_probe
+sbatch --partition=short --cpus-per-task=32 --mem=32G --time=02:00:00 --wrap "MPLBACKEND=Agg /scratch/$USER/envs/lowmed/bin/python external_shift.py --n_jobs 32"
+```
+
+When the `gpu` partition's submit limit is full, `extract_external.sbatch` also fits in `gpu-short` (add `--partition=gpu-short --time=02:00:00`; about 10–70 minutes per set for all seven models).
+
 ## 📊 Results
 
 The full grid is running on the Explorer cluster under the protocol above. The results table, with 95% CIs and the Holm-corrected comparisons from `compare_models.py`, will be added here when the runs finish.
@@ -298,15 +346,15 @@ Test AUC by training-set size from `probe_curves.py`, for the seven probe models
 |  | 1,000 | 0.961 | 0.954 | 0.984 | 0.955 | 0.993 | 0.932 | 0.972 |
 |  | 5,216 (all) | 0.964 | 0.949 | 0.983 | 0.964 | 0.995 | 0.944 | 0.971 |
 | HAM10000 | 50 | 0.746 | 0.855 | 0.848 | 0.805 | 0.732 | 0.810 | 0.811 |
-|  | 100 | 0.791 | 0.878 | 0.874 | 0.838 | 0.763 | 0.841 | 0.836 |
-|  | 300 | 0.826 | 0.902 | 0.898 | 0.864 | 0.783 | 0.866 | 0.850 |
+|  | 100 | 0.791 | 0.877 | 0.874 | 0.838 | 0.763 | 0.841 | 0.836 |
+|  | 300 | 0.826 | 0.902 | 0.898 | 0.864 | 0.782 | 0.866 | 0.850 |
 |  | 1,000 | 0.879 | 0.928 | 0.932 | 0.898 | 0.830 | 0.903 | 0.875 |
 |  | 6,403 (all) | 0.931 | 0.956 | 0.958 | 0.937 | 0.874 | 0.939 | 0.897 |
 | CheXpert | 25 | 0.684 | 0.680 | 0.835 | 0.688 | 0.648† | 0.632 | 0.742 |
 |  | 100 | 0.766 | 0.743 | 0.877 | 0.702 | 0.721† | 0.690 | 0.782 |
 |  | 300 | 0.810 | 0.784 | 0.904 | 0.758 | 0.787† | 0.740 | 0.804 |
 |  | 1,000 | 0.840 | 0.803 | 0.909 | 0.788 | 0.839† | 0.769 | 0.820 |
-|  | 62,761 (all) | 0.864 | 0.843 | 0.928 | 0.858 | 0.891† | 0.825 | 0.856 |
+|  | 62,761 (all) | 0.864 | 0.842 | 0.928 | 0.858 | 0.891† | 0.826 | 0.854 |
 
 † RAD-DINO saw the CheXpert test images, without labels, during pretraining (see [Models](#-models)).
 
@@ -321,14 +369,14 @@ Paired differences in test AUC on the same subsets and test images. `*` marks Ho
 |  | 5,216 (all) | +0.034* | +0.032* | +0.027* | −0.015* |
 | HAM10000 | 50 | −0.008 (0.75) | −0.073* (1.00) | +0.002 (0.45) | +0.109* (1.00) |
 |  | 100 | −0.003 (0.60) | −0.075* (1.00) | −0.005 (0.55) | +0.086* (1.00) |
-|  | 300 | −0.004 (0.65) | −0.081* (1.00) | −0.015 (0.90) | +0.076* (1.00) |
+|  | 300 | −0.003 (0.65) | −0.082* (1.00) | −0.015 (0.90) | +0.076* (1.00) |
 |  | 1,000 | +0.004 (0.80) | −0.068* (1.00) | −0.029* (1.00) | +0.049* (1.00) |
 |  | 6,403 (all) | +0.002 (0.80) | −0.063* (1.00) | −0.042* (1.00) | +0.025* (1.00) |
 | CheXpert | 25 | +0.155* (1.00) | −0.040† (0.75) | +0.109* (1.00) | −0.003 (0.45) |
 |  | 100 | +0.134* (1.00) | +0.019† (0.60) | +0.092* (1.00) | −0.023 (0.65) |
 |  | 300 | +0.119* (1.00) | +0.030† (0.65) | +0.064 (1.00) | −0.026 (0.80) |
 |  | 1,000 | +0.106* (1.00) | +0.051† (0.95) | +0.050 (0.95) | −0.036 (0.95) |
-|  | 62,761 (all) | +0.085* (1.00) | +0.033† (1.00) | +0.031 (1.00) | −0.021 (1.00) |
+|  | 62,761 (all) | +0.086* (1.00) | +0.033† (1.00) | +0.029 (1.00) | −0.022 (1.00) |
 
 - **Pediatric pneumonia:** medical pretraining helps in all three pairs at every size. The largest gap is RAD-DINO − DINOv2 at 25 images (+0.11 AUC).
 - **Dermoscopy (HAM10000):**
@@ -373,6 +421,86 @@ SD and SE are medians over pairs, in AUC units, for one study's paired differenc
 ![Sources of variance in a single study](images/reliability_variance.png)
 ![Agreement of one and five studies with the held-out mean](images/reliability_agreement.png)
 
+### Do low-data comparisons hold on an external test set?
+
+The probes above also score an external test set from another hospital (described under Datasets). Each draw is then one study with two verdicts: one from its own test set and one from the external set.
+
+Test AUC on the external sets, mean over draws:
+
+| Trained on → external set | n | ImageNet DenseNet-121 | SigLIP | MedSigLIP | DINOv2 | RAD-DINO | CLIP | BiomedCLIP |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pneumonia → NIH | 100 | 0.699 | 0.800 | 0.877 | 0.773 | 0.685† | 0.727 | 0.825 |
+|  | 1,000 | 0.723 | 0.820 | 0.854 | 0.820 | 0.730† | 0.737 | 0.814 |
+|  | 5,216 (all) | 0.743 | 0.812 | 0.808 | 0.840 | 0.751† | 0.618 | 0.820 |
+| CheXpert → NIH | 100 | 0.672 | 0.855 | 0.902 | 0.764 | 0.644† | 0.683 | 0.847 |
+|  | 1,000 | 0.666 | 0.849 | 0.918 | 0.847 | 0.749† | 0.757 | 0.855 |
+|  | 62,761 (all) | 0.768 | 0.895 | 0.927 | 0.869 | 0.873† | 0.680 | 0.895 |
+| HAM10000 → BCN20000 | 100 | 0.620 | 0.745 | 0.756 | 0.707 | 0.663 | 0.686 | 0.712 |
+|  | 1,000 | 0.684 | 0.793 | 0.811 | 0.783 | 0.703 | 0.735 | 0.751 |
+|  | 6,403 (all) | 0.718 | 0.809 | 0.826 | 0.816 | 0.733 | 0.748 | 0.774 |
+
+† RAD-DINO saw the NIH images, without labels, during pretraining.
+
+Paired differences, in-domain → external. `*` marks Holm-adjusted p < 0.05 over the five comparisons per size, on each test set separately.
+
+| Trained on → external set | n | MedSigLIP − SigLIP | RAD-DINO − DINOv2 | BiomedCLIP − CLIP | SigLIP − ImageNet DenseNet-121 |
+|---|---:|---:|---:|---:|---:|
+| Pneumonia → NIH | 25 | +0.049* → +0.075* | +0.106* → −0.037† | +0.046* → +0.126* | −0.009 → +0.126* |
+|  | 100 | +0.036* → +0.076* | +0.062* → −0.088*† | +0.052* → +0.098* | −0.009 → +0.101* |
+|  | 300 | +0.033* → +0.061* | +0.045* → −0.089*† | +0.050* → +0.080* | −0.005 → +0.098* |
+|  | 1,000 | +0.030* → +0.034* | +0.038* → −0.090*† | +0.040* → +0.077* | −0.007 → +0.096* |
+|  | 5,216 (all) | +0.034* → −0.004 | +0.032* → −0.088*† | +0.027* → +0.202* | −0.015* → +0.069* |
+| CheXpert → NIH | 25 | +0.155* → +0.128* | −0.040 → −0.110*† | +0.109* → +0.218* | −0.003 → +0.074* |
+|  | 100 | +0.134* → +0.047* | +0.019 → −0.121*† | +0.092* → +0.163* | −0.023 → +0.182* |
+|  | 300 | +0.119* → +0.074* | +0.030 → −0.147*† | +0.064 → +0.120* | −0.026 → +0.164* |
+|  | 1,000 | +0.106* → +0.069* | +0.051 → −0.098*† | +0.050 → +0.097* | −0.036 → +0.183* |
+|  | 62,761 (all) | +0.086* → +0.031* | +0.033 → +0.005† | +0.029 → +0.214* | −0.022 → +0.127* |
+| HAM10000 → BCN20000 | 50 | −0.008 → +0.009 | −0.073* → −0.041* | +0.002 → +0.027* | +0.109* → +0.129* |
+|  | 100 | −0.003 → +0.011* | −0.075* → −0.044* | −0.005 → +0.026* | +0.086* → +0.126* |
+|  | 300 | −0.003 → +0.008 | −0.082* → −0.073* | −0.015 → +0.019* | +0.076* → +0.136* |
+|  | 1,000 | +0.004 → +0.018* | −0.068* → −0.080* | −0.029* → +0.016* | +0.049* → +0.109* |
+|  | 6,403 (all) | +0.002 → +0.017* | −0.063* → −0.083* | −0.042* → +0.026* | +0.025* → +0.091* |
+
+Over all 21 model pairs, each size counted as one pair–size:
+
+| Trained on → external set | One study vs its own test set's mean | One study vs the external mean | In-domain and external means agree | Significant in-domain, and in the same direction externally | Significant reversals |
+|---|---:|---:|---:|---:|---:|
+| Pneumonia → NIH | 0.84–1.00 | 0.51–0.63 | 11–13 of 21 per size | 60 of 121 | 29 of 147 (4 of 105 without RAD-DINO) |
+| CheXpert → NIH | 0.83–0.98 | 0.58–0.83 | 12–18 of 21 | 66 of 81 | 9 of 168 (6 of 120) |
+| HAM10000 → BCN20000 | 0.91–0.97 | 0.77–0.85 | 16–18 of 21 | 88 of 104 | 9 of 126 (6 of 90) |
+
+The first two columns are ranges over training-set sizes. "Significant" means the 95% CI of the paired difference (bootstrap over test cases and draws, uncorrected) excludes zero. A reversal is significant on both test sets, with opposite signs.
+
+- **The shift hits models unevenly, so rankings change.**
+  - The ImageNet DenseNet loses the most AUC on CheXpert → NIH (0.864 → 0.768 with the full pool) and on HAM10000 → BCN20000 (0.19 on average over sizes). On pneumonia → NIH only RAD-DINO loses more.
+  - MedSigLIP keeps its CheXpert AUC on NIH (0.928 → 0.927 with the full pool).
+- **"SigLIP adds nothing over ImageNet on chest X-rays" holds only on the in-domain test sets.** In-domain, the two tie on both chest datasets; with pneumonia's full pool, ImageNet is even ahead. On both NIH sets, SigLIP leads by 0.07–0.18 at every size.
+- **The medical − general verdict flips in two of the matched pairs.**
+  - BiomedCLIP vs CLIP on dermoscopy: in-domain they tie, and CLIP leads by 0.03–0.04 from 1,000 images. On BCN20000, BiomedCLIP leads by 0.02–0.03 at every size.
+  - RAD-DINO vs DINOv2 on pneumonia: in-domain RAD-DINO leads by 0.03–0.11 at every size. On adult NIH it trails by 0.04–0.10, significantly from 50 images. On CheXpert → NIH it also trails, by 0.10–0.15 up to 3,000 images, although it saw the NIH images in pretraining. RAD-DINO is in 25 of the 29 pneumonia reversals.
+- **One in-domain study is a poor guide to the external ranking.** From pediatric pneumonia to adult NIH, a single study gets the external order right 51–63% of the time over all pairs (0.76 at n ≤ 300 without RAD-DINO). Only 60 of the 121 differences that are significant in-domain stay significant in the same direction.
+- **More training data does not fix it.** In-domain agreement rises with n, but agreement with the external ranking does not. On CheXpert → NIH it falls from 0.83 at 25 images to about 0.6 from 1,000 on. Extra in-domain data sharpens the in-domain verdict but can fit the source hospital:
+  - CLIP's NIH AUC peaks at 1,000 CheXpert images and falls to 0.68 with the full pool.
+  - MedSigLIP's paediatric probe falls on adult NIH from 0.885 at 50 images to 0.808 with the full pool, and its lead over SigLIP is gone from 3,000 images.
+- **Within an external set, the reliability picture repeats.** `reliability.py` on the external sets shows the same normal-model relation between z and agreement. The training subset dominates even more there, because the external test sets are large: at n ≤ 300 it accounts for 80–99% of a single study's variance.
+- **Caveats:**
+  - each task has one external site;
+  - NIH labels are mined from radiology reports;
+  - pneumonia → NIH also changes the population and the label definition;
+  - RAD-DINO saw the NIH images during pretraining.
+
+![In-domain vs external comparisons](images/external_shift.png)
+
+<details>
+<summary>External-set data-efficiency curves and reliability</summary>
+
+![Pneumonia to NIH curves](images/pneumonia_nih_curves.png)
+![CheXpert to NIH curves](images/chexpert_nih_curves.png)
+![HAM10000 to BCN20000 curves](images/ham10000_bcn_curves.png)
+![Agreement on the external sets](images/reliability_external_agreement.png)
+
+</details>
+
 ## 📁 Project Structure
 
 ```
@@ -381,6 +509,7 @@ SD and SE are medians over pairs, in AUC units, for one study's paired differenc
 ├── extract_features.py        # cache frozen-backbone features for the probe models
 ├── probe_curves.py            # data-efficiency curves from the cached features
 ├── reliability.py             # how reliable a single low-data comparison is, from the curve predictions
+├── external_shift.py          # whether in-domain comparisons hold on the external test sets
 ├── requirements.txt
 ├── data.py, main.py, train.py, evaluate.py   # earlier course-version scripts, not used by run_experiment.py
 ├── slurm/
@@ -388,10 +517,12 @@ SD and SE are medians over pairs, in AUC units, for one study's paired differenc
 │   ├── run_experiment.sbatch  # GPU job for run_experiment.py
 │   ├── extract_features.sbatch  # GPU job for extract_features.py
 │   ├── probe_curves.sbatch    # CPU job for probe_curves.py
+│   ├── download_external.sbatch  # downloads NIH ChestX-ray14 (test split) and BCN20000
+│   ├── extract_external.sbatch   # GPU job: external-set features, unpacked to local disk
 │   └── submit_queue.sh        # submits queued jobs within the QOS limits
 ├── src/
 │   ├── protocol.py            # model grid, shared protocol, per-dataset settings, comparisons
-│   ├── data/                  # chest_xray_dataset.py, HAM10000_dataset.py, chexpert_dataset.py
+│   ├── data/                  # chest_xray_dataset.py, HAM10000_dataset.py, chexpert_dataset.py, external_datasets.py
 │   ├── models/                # backbones.py (all models), ModelC.py (head, MedSigLIP preprocessing)
 │   └── utils/                 # train_utils.py, kfold_utils.py, stats_utils.py, plot_utils.py, subset_utils.py
 └── images/                    # README figures

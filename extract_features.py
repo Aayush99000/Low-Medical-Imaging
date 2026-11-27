@@ -8,9 +8,13 @@ Examples:
     python extract_features.py --dataset pneumonia --model C_medsiglip_probe
     python extract_features.py --dataset chexpert --model B_imagenet_probe --batch_size 128
     python extract_features.py --dataset pneumonia --model B_imagenet_probe --smoke_test   # 64px pipeline check
+    python extract_features.py --dataset chexpert --model C_medsiglip_probe --external nih  # an external test set
 
 Output: <out_dir>/<dataset>_<model>_features.npz with pool_X, pool_y, pool_paths (the training pool) and
-test_X, test_y, test_paths. Features are stored as float16.
+test_X, test_y, test_paths. With --external, <out_dir>/<external>_<model>_features.npz with X and the file names
+of every image of the external set (src/data/external_datasets.py), loaded as --dataset loads its images (the chest
+datasets load images the same way, so pneumonia and chexpert share the nih cache); slurm/extract_external.sbatch
+runs this. Features are stored as float16.
 '''
 import argparse
 import json
@@ -21,6 +25,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from run_experiment import add_data_args, pick_device
+from src.data.external_datasets import EXTERNAL_ROOTS, EXTERNAL_SETS, external_images
 from src.protocol import MODEL_ZOO, PROTOCOL
 from src.models.backbones import build_model, get_preprocessing
 
@@ -36,6 +41,9 @@ def parse_args():
     p.add_argument("--batch_size", type=int, default=64)
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--smoke_test", action="store_true", help="64px images, to check the pipeline quickly")
+    p.add_argument("--external", choices=sorted({e for sets in EXTERNAL_SETS.values() for e in sets}),
+                   help="cache this external test set instead of the training pool and test set")
+    p.add_argument("--external_root", help="folder of the external set (default: EXTERNAL_ROOTS)")
     return p.parse_args()
 
 
@@ -81,6 +89,22 @@ def extract(backbone, dataset, batch_size, num_workers, device, name):
     return np.concatenate(feats).astype(np.float16)
 
 
+def extract_external(args, spec, backbone, prep, image_size, device):
+    root = args.external_root or EXTERNAL_ROOTS[args.external]
+    paths = external_images(args.external, root)
+    print(f"[extract_features] {args.external} {args.model} on {device}: {len(paths)} images at {image_size}, "
+          f"{backbone.out_dim}-d features")
+    X = extract(backbone, image_dataset(args.dataset, paths, [0] * len(paths), prep),
+                args.batch_size, args.num_workers, device, args.external)
+    out = Path(args.out_dir) / f"{args.external}_{args.model}{'_smoke' if args.smoke_test else ''}_features.npz"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    meta = {"external": args.external, "loaded_as": args.dataset, "root": root, "model": args.model, **spec,
+            "image_size": list(image_size), "preprocessing": prep, "device": str(device)}
+    # file names rather than paths: the images may have been unpacked to a node's local disk
+    np.savez(out, X=X, names=np.asarray([Path(p).name for p in paths]), meta=json.dumps(meta, default=str))
+    print(f"[extract_features] Saved {X.shape} features to {out}")
+
+
 def main():
     args = parse_args()
     spec = MODEL_ZOO[args.model]
@@ -88,10 +112,15 @@ def main():
     image_size = (64, 64) if args.smoke_test else PROTOCOL["image_size"]
     prep = get_preprocessing(spec["backbone"], image_size)
 
-    (pool_paths, pool_y), (test_paths, test_y) = dataset_pools(args)
-
     backbone = build_model(spec["backbone"], spec["weights"], spec["regime"], num_classes=2,
                            image_size=image_size).backbone.eval().to(device)
+    if args.external:
+        if args.external not in EXTERNAL_SETS[args.dataset]:
+            raise SystemExit(f"{args.external} is not an external test set for {args.dataset}")
+        extract_external(args, spec, backbone, prep, image_size, device)
+        return
+
+    (pool_paths, pool_y), (test_paths, test_y) = dataset_pools(args)
     print(f"[extract_features] {args.dataset} {args.model} on {device}: {len(pool_paths)} pool + "
           f"{len(test_paths)} test images at {image_size}, {backbone.out_dim}-d features")
     pool_X = extract(backbone, image_dataset(args.dataset, pool_paths, pool_y, prep),
